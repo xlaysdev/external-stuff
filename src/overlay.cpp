@@ -10,8 +10,11 @@
 
 using Microsoft::WRL::ComPtr;
 
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+
 namespace {
 LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(h, m, w, l)) return true;
     if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
     return DefWindowProcW(h, m, w, l);
 }
@@ -42,6 +45,7 @@ struct Overlay::Impl {
     ATOM cls{};
     int w = 0, h = 0;
     bool imguiWin = false, imguiDx = false;
+    bool interactive = false;
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<IDXGISwapChain> sc;
@@ -159,6 +163,16 @@ bool Overlay::Frame(const DrawFn& draw) {
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     HRESULT hr = p_->sc->Present(1, 0);
     return SUCCEEDED(hr);
+}
+
+void Overlay::SetInteractive(bool interactive) {
+    if (!p_ || !p_->hwnd || p_->interactive == interactive) return;
+    LONG_PTR ex = GetWindowLongPtrW(p_->hwnd, GWL_EXSTYLE);
+    ex = interactive ? (ex & ~WS_EX_TRANSPARENT) : (ex | WS_EX_TRANSPARENT);
+    SetWindowLongPtrW(p_->hwnd, GWL_EXSTYLE, ex);
+    SetWindowPos(p_->hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    p_->interactive = interactive;
 }
 
 Overlay::~Overlay() {
