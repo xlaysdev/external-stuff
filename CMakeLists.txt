@@ -10,7 +10,9 @@ option(BUILD_TESTS "Build the portable core test" ON)
 if(BUILD_TESTS)
   add_executable(test_core tests/test_core.cpp)
   target_include_directories(test_core PRIVATE include)
-  add_custom_target(run_tests COMMAND test_core DEPENDS test_core)
+  add_executable(test_aim tests/test_aim.cpp)
+  target_include_directories(test_aim PRIVATE include)
+  add_custom_target(run_tests COMMAND test_core COMMAND test_aim DEPENDS test_core test_aim)
 endif()
 
 if(WIN32)
@@ -33,4 +35,6 @@ if(WIN32)
   target_include_directories(rbx-esp PRIVATE include src)
   target_compile_definitions(rbx-esp PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(rbx-esp PRIVATE imgui_lib d3d11 dxgi dwmapi)
+  # input.hpp uses SendInput/GetForegroundWindow directly (no extra import libs needed beyond User32,
+  # which is linked by default on Windows).
 endif()
