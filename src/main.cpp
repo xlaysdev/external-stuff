@@ -1,24 +1,33 @@
-// Roblox external ESP + aim assist/triggerbot, built on the user's offsets.hpp (version-70bb79661b974de9).
-// Usage:  rbx-esp.exe --probe                  print what every offset resolves to, then exit
-//         rbx-esp.exe [options]                run the overlay (END key quits)
-//           --fov DEG              vertical camera FOV, default 70 (Roblox default; UNASSUMED if changed)
-//           --aim-fov PX           aim-assist selection radius in screen pixels, default 120, UNCALIBRATED
-//           --smoothing F          0..1, 1 = snap instantly, default 0.35, UNCALIBRATED
-//           --trigger-tol PX       triggerbot fire tolerance in pixels, default 6, UNCALIBRATED
-// Keys:  INSERT toggles the menu. While the menu is open the overlay stops being click-through, so
-//        you can click its widgets; close it (INSERT again) to click through to the game again.
-//        Hold the mouse side button (XBUTTON2) for aim assist. CAPS LOCK toggles the triggerbot —
-//        this works even with the menu closed, same as the menu's own checkbox.
-// Aim assist only ever moves the mouse toward a target already inside the aim-fov of screen center;
-// it never aims from zero. The triggerbot only fires while Roblox has foreground focus (rechecked
-// every frame) and releases nothing held because it never holds a key, only sends a down+up click.
-// Settings persist to rbx-esp.cfg next to the exe via the menu's Save button; Load() runs at startup.
+// Roblox external ESP + aim assist + triggerbot.
+// Offsets: version-70bb79661b974de9 (offsets.hpp). Re-dump after Roblox updates.
+//
+// Usage:
+//   rbx-esp.exe --probe
+//   rbx-esp.exe [--console] [--fov N] [--aim-fov N] ...
+//
+// --console   opens a command thread (MegaHack-style). Type help.
+//
+// Default binds (touchpad-safe):
+//   RALT      aim assist (hold)
+//   CAPS      triggerbot toggle
+//   INSERT    menu
+//   END       quit
+// All rebindable from menu or console:  bind aim RALT
+//
+// This build is PURE EXTERNAL (ReadProcessMemory only).
+// There is no Luau VM and no injection. `exec` is acknowledged and rejected honestly.
 #include <windows.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
+#include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -32,43 +41,79 @@
 #include "rbx.hpp"
 
 namespace {
+
 constexpr wchar_t kExe[] = L"RobloxPlayerBeta.exe";
 constexpr char kConfigPath[] = "rbx-esp.cfg";
-// Roblox's Camera.FieldOfView default is 70 degrees (vertical). The dump has NO camera FOV offset, so
-// this is an ASSUMPTION; the menu's FOV slider lets you correct it live. Boxes drift at screen edges
-// if it is wrong.
+
 constexpr float kDefaultFovDeg = 70.0f;
-// ASSUMED R15-like proportions in studs, UNCALIBRATED. Tune after looking at a real character.
-constexpr float kAboveRoot = 2.8f, kBelowRoot = 3.2f, kWidthRatio = 0.55f;
-// Where on the box the aim point sits, 0 = top of head, 1 = bottom of root. 0.35 ~= upper chest.
-// UNCALIBRATED, and the dump has no hitbox-size offset to check this against.
-constexpr float kAimHeightFrac = 0.35f;
-constexpr int kAimKey = VK_XBUTTON2;
-constexpr int kTriggerToggleKey = VK_CAPITAL;
-constexpr int kMenuToggleKey = VK_INSERT;
+constexpr float kAboveRoot = 2.8f;
+constexpr float kBelowRoot = 3.2f;
+constexpr float kWidthRatio = 0.55f;
+constexpr float kAimHead = 0.18f;
+constexpr float kAimChest = 0.35f;
+constexpr float kAimPelvis = 0.55f;
+
+struct Binds {
+    int aim = VK_RMENU;       // RALT — works on every laptop keyboard
+    int trigger = VK_CAPITAL; // CAPS
+    int menu = VK_INSERT;
+    int quit = VK_END;
+};
 
 struct MenuState {
     bool open = false;
     bool espEnabled = true;
+    bool boxEnabled = true;
+    bool healthBarEnabled = true;
+    bool nameEnabled = true;
+    bool distEnabled = true;
+    bool snaplines = false;
+    bool fovCircle = true;
     bool aimEnabled = true;
     bool triggerEnabled = false;
+    bool stickyAim = true;
+    bool aliveOnly = true;
+    int aimBone = 1;  // 0 head 1 chest 2 pelvis
     float fov = kDefaultFovDeg;
     float aimFovPx = 120.0f;
-    float smoothing = 0.35f;
+    float smoothing = 0.28f;
     float triggerTolPx = 6.0f;
-    char nameFilter[64] = "";  // empty = no filter, applies to both ESP and target selection
+    float maxAimDist = 400.0f;
+    char nameFilter[64] = "";
+    Binds binds;
     std::string lastSaveMsg;
+    std::string stickyName;
+    std::string consoleLog;  // last console reply shown in menu
 };
+
+std::mutex g_menuMu;
+MenuState g_menu;
+std::atomic<bool> g_running{true};
+std::atomic<bool> g_consoleMode{false};
 
 void LoadMenu(MenuState& m) {
     auto kv = config::Load(kConfigPath);
     m.espEnabled = config::GetBool(kv, "esp_enabled", m.espEnabled);
+    m.boxEnabled = config::GetBool(kv, "box_enabled", m.boxEnabled);
+    m.healthBarEnabled = config::GetBool(kv, "health_bar", m.healthBarEnabled);
+    m.nameEnabled = config::GetBool(kv, "name_enabled", m.nameEnabled);
+    m.distEnabled = config::GetBool(kv, "dist_enabled", m.distEnabled);
+    m.snaplines = config::GetBool(kv, "snaplines", m.snaplines);
+    m.fovCircle = config::GetBool(kv, "fov_circle", m.fovCircle);
     m.aimEnabled = config::GetBool(kv, "aim_enabled", m.aimEnabled);
     m.triggerEnabled = config::GetBool(kv, "trigger_enabled", m.triggerEnabled);
+    m.stickyAim = config::GetBool(kv, "sticky_aim", m.stickyAim);
+    m.aliveOnly = config::GetBool(kv, "alive_only", m.aliveOnly);
+    m.aimBone = static_cast<int>(config::GetFloat(kv, "aim_bone", static_cast<float>(m.aimBone)));
     m.fov = config::GetFloat(kv, "fov", m.fov);
     m.aimFovPx = config::GetFloat(kv, "aim_fov_px", m.aimFovPx);
     m.smoothing = config::GetFloat(kv, "smoothing", m.smoothing);
     m.triggerTolPx = config::GetFloat(kv, "trigger_tol_px", m.triggerTolPx);
+    m.maxAimDist = config::GetFloat(kv, "max_aim_dist", m.maxAimDist);
+    m.binds.aim = static_cast<int>(config::GetFloat(kv, "bind_aim", static_cast<float>(m.binds.aim)));
+    m.binds.trigger = static_cast<int>(config::GetFloat(kv, "bind_trigger", static_cast<float>(m.binds.trigger)));
+    m.binds.menu = static_cast<int>(config::GetFloat(kv, "bind_menu", static_cast<float>(m.binds.menu)));
+    m.binds.quit = static_cast<int>(config::GetFloat(kv, "bind_quit", static_cast<float>(m.binds.quit)));
     std::string nf = config::GetString(kv, "name_filter", "");
     std::snprintf(m.nameFilter, sizeof(m.nameFilter), "%s", nf.c_str());
 }
@@ -76,227 +121,559 @@ void LoadMenu(MenuState& m) {
 bool SaveMenu(const MenuState& m) {
     return config::Save(kConfigPath, {
         {"esp_enabled", m.espEnabled ? "1" : "0"},
+        {"box_enabled", m.boxEnabled ? "1" : "0"},
+        {"health_bar", m.healthBarEnabled ? "1" : "0"},
+        {"name_enabled", m.nameEnabled ? "1" : "0"},
+        {"dist_enabled", m.distEnabled ? "1" : "0"},
+        {"snaplines", m.snaplines ? "1" : "0"},
+        {"fov_circle", m.fovCircle ? "1" : "0"},
         {"aim_enabled", m.aimEnabled ? "1" : "0"},
         {"trigger_enabled", m.triggerEnabled ? "1" : "0"},
+        {"sticky_aim", m.stickyAim ? "1" : "0"},
+        {"alive_only", m.aliveOnly ? "1" : "0"},
+        {"aim_bone", std::to_string(m.aimBone)},
         {"fov", std::to_string(m.fov)},
         {"aim_fov_px", std::to_string(m.aimFovPx)},
         {"smoothing", std::to_string(m.smoothing)},
         {"trigger_tol_px", std::to_string(m.triggerTolPx)},
+        {"max_aim_dist", std::to_string(m.maxAimDist)},
+        {"bind_aim", std::to_string(m.binds.aim)},
+        {"bind_trigger", std::to_string(m.binds.trigger)},
+        {"bind_menu", std::to_string(m.binds.menu)},
+        {"bind_quit", std::to_string(m.binds.quit)},
         {"name_filter", m.nameFilter},
     });
 }
 
-// A MegaHack-ish dark blue skin. Cosmetic only — every control above still works with ImGui's
-// default style, this just changes colors.
 void ApplyMenuStyle() {
     ImGuiStyle& s = ImGui::GetStyle();
     s.WindowRounding = 6.0f;
     s.FrameRounding = 4.0f;
     s.GrabRounding = 4.0f;
+    s.WindowBorderSize = 1.0f;
     ImVec4* c = s.Colors;
-    c[ImGuiCol_WindowBg] = ImVec4(0.09f, 0.10f, 0.14f, 0.97f);
-    c[ImGuiCol_TitleBg] = ImVec4(0.14f, 0.22f, 0.42f, 1.00f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.17f, 0.28f, 0.52f, 1.00f);
-    c[ImGuiCol_Button] = ImVec4(0.17f, 0.28f, 0.52f, 1.00f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.22f, 0.36f, 0.64f, 1.00f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.12f, 0.20f, 0.40f, 1.00f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.14f, 0.16f, 0.22f, 1.00f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.18f, 0.20f, 0.28f, 1.00f);
-    c[ImGuiCol_SliderGrab] = ImVec4(0.30f, 0.50f, 0.85f, 1.00f);
-    c[ImGuiCol_SliderGrabActive] = ImVec4(0.40f, 0.60f, 0.95f, 1.00f);
-    c[ImGuiCol_CheckMark] = ImVec4(0.40f, 0.65f, 1.00f, 1.00f);
+    c[ImGuiCol_WindowBg] = ImVec4(0.07f, 0.08f, 0.11f, 0.96f);
+    c[ImGuiCol_TitleBg] = ImVec4(0.12f, 0.18f, 0.36f, 1.00f);
+    c[ImGuiCol_TitleBgActive] = ImVec4(0.16f, 0.24f, 0.48f, 1.00f);
+    c[ImGuiCol_Button] = ImVec4(0.16f, 0.24f, 0.48f, 1.00f);
+    c[ImGuiCol_ButtonHovered] = ImVec4(0.22f, 0.32f, 0.60f, 1.00f);
+    c[ImGuiCol_ButtonActive] = ImVec4(0.28f, 0.40f, 0.72f, 1.00f);
+    c[ImGuiCol_FrameBg] = ImVec4(0.12f, 0.14f, 0.20f, 1.00f);
+    c[ImGuiCol_CheckMark] = ImVec4(0.40f, 0.70f, 1.00f, 1.00f);
+    c[ImGuiCol_SliderGrab] = ImVec4(0.30f, 0.50f, 0.90f, 1.00f);
+    c[ImGuiCol_Header] = ImVec4(0.16f, 0.24f, 0.48f, 0.80f);
 }
 
-bool ValidateModule(const Process& p, const ModuleRange& mod) {
-    uint16_t mz = 0;
-    if (!p.ReadRaw(mod.base, &mz, 2) || mz != 0x5A4D) { std::puts("FAIL: no MZ header at module base"); return false; }
-    auto lfanew = Read<uint32_t>(p, mod.base + 0x3C);
-    if (!lfanew || *lfanew > 0x1000) { std::puts("FAIL: bad e_lfanew"); return false; }
-    auto sig = Read<uint32_t>(p, mod.base + *lfanew);
-    auto sizeOfImage = Read<uint32_t>(p, mod.base + *lfanew + 0x50);
-    if (!sig || *sig != 0x4550) { std::puts("FAIL: no PE signature"); return false; }
-    if (!sizeOfImage || *sizeOfImage != mod.size) {
-        std::printf("FAIL: SizeOfImage %#x != module size %#zx\n", sizeOfImage ? *sizeOfImage : 0, mod.size);
-        return false;
-    }
-    return true;
+bool NameMatches(const std::string& name, const char* filter) {
+    if (!filter || !filter[0]) return true;
+    std::string a = name, b = filter;
+    std::transform(a.begin(), a.end(), a.begin(), ::tolower);
+    std::transform(b.begin(), b.end(), b.begin(), ::tolower);
+    return a.find(b) != std::string::npos;
 }
 
-int Probe(const Process& p, const ModuleRange& mod) {
-    rbx::Reader r(p, mod.base, mod.size);
-    std::printf("module base %#zx size %#zx; FakeDataModel RVA %#llx (inside image: %s)\n", mod.base, mod.size,
-                static_cast<unsigned long long>(Offsets::FakeDataModel::Pointer),
-                Offsets::FakeDataModel::Pointer < mod.size ? "yes" : "NO");
-    auto dm = r.DataModel();
-    if (!dm) { std::puts("A1 FAILED: DataModel did not resolve (stale offsets or wrong build?)"); return 2; }
-    auto dmCls = r.ClassName(*dm);
-    std::printf("DataModel %#zx  ClassName=%s  (expect 'DataModel')\n", *dm, dmCls ? dmCls->c_str() : "<unreadable>");
-    int shown = 0;
-    for (uintptr_t c : r.Children(*dm)) {
-        auto n = r.Name(c), k = r.ClassName(c);
-        std::printf("  child %#zx  name=%s  class=%s\n", c, n ? n->c_str() : "?", k ? k->c_str() : "?");
-        if (++shown >= 40) break;
+float AimFracForBone(int bone) {
+    switch (bone) {
+        case 0: return kAimHead;
+        case 2: return kAimPelvis;
+        default: return kAimChest;
     }
-    rbx::Frame f;
-    auto st = r.Snapshot(f);
-    std::printf("snapshot: %s\n", rbx::ToString(st));
-    if (st != rbx::Status::Ok) return 3;
-    auto row = BasisFromRotation(f.camRot, true);
-    auto col = BasisFromRotation(f.camRot, false);
-    std::printf("local=%s cam=(%.2f %.2f %.2f) orthonormal row-major=%d column-major=%d\n", f.localName.c_str(),
-                f.camPos.x, f.camPos.y, f.camPos.z, Orthonormal(row), Orthonormal(col));
-    std::printf("look vector if row-major: (%.2f %.2f %.2f)  Move the camera and re-run to see which makes sense.\n",
-                -row.back.x, -row.back.y, -row.back.z);
-    for (auto& e : f.players)
-        std::printf("  player %s pos=(%.1f %.1f %.1f) hp=%.0f/%.0f\n", e.name.c_str(), e.pos.x, e.pos.y, e.pos.z,
-                    e.health, e.maxHealth);
-    std::printf("%zu other players resolved\n", f.players.size());
+}
+
+void DrawCornerBox(ImDrawList* dl, float x0, float y0, float x1, float y1, ImU32 col, float thickness = 1.6f) {
+    float w = x1 - x0, h = y1 - y0;
+    float lx = w * 0.25f, ly = h * 0.25f;
+    dl->AddLine({x0, y0}, {x0 + lx, y0}, col, thickness);
+    dl->AddLine({x0, y0}, {x0, y0 + ly}, col, thickness);
+    dl->AddLine({x1, y0}, {x1 - lx, y0}, col, thickness);
+    dl->AddLine({x1, y0}, {x1, y0 + ly}, col, thickness);
+    dl->AddLine({x0, y1}, {x0 + lx, y1}, col, thickness);
+    dl->AddLine({x0, y1}, {x0, y1 - ly}, col, thickness);
+    dl->AddLine({x1, y1}, {x1 - lx, y1}, col, thickness);
+    dl->AddLine({x1, y1}, {x1, y1 - ly}, col, thickness);
+}
+
+void DrawHealthBar(ImDrawList* dl, float x0, float y0, float x1, float y1, float hp, float maxHp) {
+    if (maxHp <= 0.0f) return;
+    float t = std::clamp(hp / maxHp, 0.0f, 1.0f);
+    float barW = 3.0f, pad = 2.0f;
+    float bx0 = x0 - pad - barW;
+    float by0 = y0, by1 = y1, h = by1 - by0;
+    dl->AddRectFilled({bx0, by0}, {bx0 + barW, by1}, IM_COL32(20, 20, 20, 180));
+    float fillH = h * t;
+    ImU32 col = t > 0.5f ? IM_COL32(60, 220, 80, 230) : (t > 0.25f ? IM_COL32(230, 180, 40, 230) : IM_COL32(230, 50, 50, 230));
+    dl->AddRectFilled({bx0, by1 - fillH}, {bx0 + barW, by1}, col);
+    dl->AddRect({bx0, by0}, {bx0 + barW, by1}, IM_COL32(0, 0, 0, 200), 0.0f, 0, 1.0f);
+}
+
+// --- console command processor (MegaHack-ish) ---------------------------------
+std::string HandleCommand(const std::string& line) {
+    std::istringstream iss(line);
+    std::string cmd;
+    iss >> cmd;
+    for (char& c : cmd) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+
+    auto setBool = [&](bool& ref, const std::string& rest) -> std::string {
+        if (rest == "1" || rest == "on" || rest == "true") { ref = true; return "on"; }
+        if (rest == "0" || rest == "off" || rest == "false") { ref = false; return "off"; }
+        ref = !ref;
+        return ref ? "toggled on" : "toggled off";
+    };
+
+    std::lock_guard<std::mutex> lock(g_menuMu);
+    MenuState& m = g_menu;
+
+    if (cmd == "help" || cmd == "?") {
+        return
+            "commands:\n"
+            "  status / players\n"
+            "  esp [on|off]   aim [on|off]   trigger [on|off]\n"
+            "  box / names / dist / snap / fovcircle / sticky / alive [on|off]\n"
+            "  set fov <deg> | aimfov <px> | smooth <0-1> | triggertol <px> | maxdist <studs>\n"
+            "  bone head|chest|pelvis\n"
+            "  filter <text> | filter clear\n"
+            "  bind aim|trigger|menu|quit <key>     (RALT, CAPS, F6, MOUSE5, A, ...)\n"
+            "  binds\n"
+            "  save | load\n"
+            "  exec \"luau\"     (not available — external only, no injector)\n"
+            "  quit";
+    }
+    if (cmd == "quit" || cmd == "exit") {
+        g_running = false;
+        return "quitting";
+    }
+    if (cmd == "status") {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "esp=%d aim=%d trigger=%d sticky=%d bone=%d fov=%.0f aimfov=%.0f smooth=%.2f",
+                      m.espEnabled, m.aimEnabled, m.triggerEnabled, m.stickyAim, m.aimBone, m.fov,
+                      m.aimFovPx, m.smoothing);
+        return buf;
+    }
+    if (cmd == "players") {
+        // filled by main loop into consoleLog when requested; here just a note
+        return "see overlay / menu for live player list (console has no frame data)";
+    }
+    if (cmd == "esp") {
+        std::string a; iss >> a;
+        return std::string("esp ") + setBool(m.espEnabled, a);
+    }
+    if (cmd == "aim") {
+        std::string a; iss >> a;
+        return std::string("aim ") + setBool(m.aimEnabled, a);
+    }
+    if (cmd == "trigger") {
+        std::string a; iss >> a;
+        return std::string("trigger ") + setBool(m.triggerEnabled, a);
+    }
+    if (cmd == "box") { std::string a; iss >> a; return std::string("box ") + setBool(m.boxEnabled, a); }
+    if (cmd == "names") { std::string a; iss >> a; return std::string("names ") + setBool(m.nameEnabled, a); }
+    if (cmd == "dist") { std::string a; iss >> a; return std::string("dist ") + setBool(m.distEnabled, a); }
+    if (cmd == "snap") { std::string a; iss >> a; return std::string("snap ") + setBool(m.snaplines, a); }
+    if (cmd == "fovcircle") { std::string a; iss >> a; return std::string("fovcircle ") + setBool(m.fovCircle, a); }
+    if (cmd == "sticky") { std::string a; iss >> a; return std::string("sticky ") + setBool(m.stickyAim, a); }
+    if (cmd == "alive") { std::string a; iss >> a; return std::string("alive ") + setBool(m.aliveOnly, a); }
+    if (cmd == "set") {
+        std::string key; float v;
+        iss >> key >> v;
+        for (char& c : key) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+        if (key == "fov") { m.fov = v; return "fov set"; }
+        if (key == "aimfov") { m.aimFovPx = v; return "aimfov set"; }
+        if (key == "smooth" || key == "smoothing") { m.smoothing = v; return "smoothing set"; }
+        if (key == "triggertol") { m.triggerTolPx = v; return "triggertol set"; }
+        if (key == "maxdist") { m.maxAimDist = v; return "maxdist set"; }
+        return "unknown set key";
+    }
+    if (cmd == "bone") {
+        std::string b; iss >> b;
+        for (char& c : b) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+        if (b == "head") m.aimBone = 0;
+        else if (b == "chest") m.aimBone = 1;
+        else if (b == "pelvis") m.aimBone = 2;
+        else return "bone head|chest|pelvis";
+        return std::string("bone ") + b;
+    }
+    if (cmd == "filter") {
+        std::string rest;
+        std::getline(iss, rest);
+        if (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+        if (rest == "clear" || rest.empty()) {
+            m.nameFilter[0] = 0;
+            return "filter cleared";
+        }
+        std::snprintf(m.nameFilter, sizeof(m.nameFilter), "%s", rest.c_str());
+        return std::string("filter set to '") + m.nameFilter + "'";
+    }
+    if (cmd == "bind") {
+        std::string which, key;
+        iss >> which >> key;
+        for (char& c : which) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+        int vk = input::ParseVk(key);
+        if (!vk) return "unknown key (try RALT, CAPS, F6, MOUSE5, Q, ...)";
+        if (which == "aim") m.binds.aim = vk;
+        else if (which == "trigger") m.binds.trigger = vk;
+        else if (which == "menu") m.binds.menu = vk;
+        else if (which == "quit") m.binds.quit = vk;
+        else return "bind aim|trigger|menu|quit <key>";
+        return std::string("bound ") + which + " -> " + input::VkName(vk);
+    }
+    if (cmd == "binds") {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "aim=%s  trigger=%s  menu=%s  quit=%s",
+                      input::VkName(m.binds.aim), input::VkName(m.binds.trigger),
+                      input::VkName(m.binds.menu), input::VkName(m.binds.quit));
+        return buf;
+    }
+    if (cmd == "save") return SaveMenu(m) ? "saved" : "save failed";
+    if (cmd == "load") {
+        LoadMenu(m);
+        return "loaded";
+    }
+    if (cmd == "exec") {
+        // Honest: this binary has no injector and no Luau runtime.
+        return "exec unavailable — this is a pure external (RPM only). "
+               "Luau execution needs injection + a script VM (different project).";
+    }
+    return "unknown command — type help";
+}
+
+void ConsoleThread() {
+    std::printf("\n[console] type help  |  quit to exit\n");
+    std::string line;
+    while (g_running) {
+        std::printf("> ");
+        std::fflush(stdout);
+        if (!std::getline(std::cin, line)) break;
+        if (line.empty()) continue;
+        std::string reply = HandleCommand(line);
+        std::printf("%s\n", reply.c_str());
+        {
+            std::lock_guard<std::mutex> lock(g_menuMu);
+            g_menu.consoleLog = reply;
+        }
+    }
+}
+
+int RunProbe(Process& proc, const ModuleRange& mod) {
+    rbx::Reader reader(proc, mod.base, mod.size);
+    rbx::Frame frame;
+    auto st = reader.ReadFrame(frame);
+    std::printf("status: %s\n", rbx::ToString(st));
+    if (st != rbx::Status::Ok) return 1;
+    std::printf("local: %s\n", frame.localName.c_str());
+    std::printf("camera pos: %.2f %.2f %.2f\n", frame.camPos.x, frame.camPos.y, frame.camPos.z);
+    std::printf("players: %zu\n", frame.players.size());
+    for (const auto& p : frame.players) {
+        std::printf("  %-24s  pos %.1f %.1f %.1f  hp %.0f/%.0f\n", p.name.c_str(), p.pos.x, p.pos.y, p.pos.z,
+                    p.health, p.maxHealth);
+    }
     return 0;
 }
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool probe = false;
-    MenuState menu;
+    bool wantConsole = false;
+    LoadMenu(g_menu);
+
     for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--probe")) probe = true;
-        else if (!std::strcmp(argv[i], "--fov") && i + 1 < argc) menu.fov = static_cast<float>(std::atof(argv[++i]));
-        else if (!std::strcmp(argv[i], "--aim-fov") && i + 1 < argc) menu.aimFovPx = static_cast<float>(std::atof(argv[++i]));
-        else if (!std::strcmp(argv[i], "--smoothing") && i + 1 < argc) menu.smoothing = static_cast<float>(std::atof(argv[++i]));
-        else if (!std::strcmp(argv[i], "--trigger-tol") && i + 1 < argc) menu.triggerTolPx = static_cast<float>(std::atof(argv[++i]));
+        if (std::strcmp(argv[i], "--probe") == 0) probe = true;
+        else if (std::strcmp(argv[i], "--console") == 0) wantConsole = true;
+        else if (std::strcmp(argv[i], "--fov") == 0 && i + 1 < argc)
+            g_menu.fov = std::strtof(argv[++i], nullptr);
+        else if (std::strcmp(argv[i], "--aim-fov") == 0 && i + 1 < argc)
+            g_menu.aimFovPx = std::strtof(argv[++i], nullptr);
+        else if (std::strcmp(argv[i], "--smoothing") == 0 && i + 1 < argc)
+            g_menu.smoothing = std::strtof(argv[++i], nullptr);
+        else if (std::strcmp(argv[i], "--trigger-tol") == 0 && i + 1 < argc)
+            g_menu.triggerTolPx = std::strtof(argv[++i], nullptr);
     }
-    LoadMenu(menu);  // file values override the compiled-in defaults, but not an explicit CLI flag above
-    if (!(menu.fov > 1 && menu.fov < 120)) { std::puts("fov must be between 1 and 120"); return 1; }
-    if (!(menu.aimFovPx > 0 && menu.aimFovPx < 2000)) { std::puts("aim-fov must be between 0 and 2000"); return 1; }
-    if (!(menu.smoothing > 0 && menu.smoothing <= 1)) { std::puts("smoothing must be between 0 (exclusive) and 1"); return 1; }
-    if (!(menu.triggerTolPx > 0 && menu.triggerTolPx < 200)) { std::puts("trigger-tol must be between 0 and 200"); return 1; }
+    g_consoleMode = wantConsole;
 
     Process proc;
-    if (!proc.Attach(kExe)) {
-        std::printf("Attach failed, GetLastError=%lu%s\n", proc.lastError(),
-                    proc.lastError() == 5 ? " (access denied: the handle was refused)" : "");
+    std::printf("waiting for %ls ...\n", kExe);
+    if (!proc.WaitAndAttach(kExe, 0, 400)) {
+        std::fprintf(stderr, "attach failed (err=%lu)\n", proc.lastError());
         return 1;
     }
-    auto mod = proc.Module(kExe);
-    if (!mod || !ValidateModule(proc, *mod)) return 1;
-    if (probe) return Probe(proc, *mod);
+    std::printf("attached pid=%lu\n", proc.pid());
+
+    auto mod = proc.Module(L"RobloxPlayerBeta.exe");
+    if (!mod) {
+        std::fprintf(stderr, "module not found\n");
+        return 1;
+    }
+    if (probe) return RunProbe(proc, *mod);
+
+    Overlay overlay;
+    if (!overlay.Init(proc.pid())) {
+        std::fprintf(stderr, "overlay init failed\n");
+        return 1;
+    }
 
     rbx::Reader reader(proc, mod->base, mod->size);
-    Overlay overlay;
-    if (!overlay.Init(proc.pid())) { std::puts("Overlay init failed (is the Roblox window visible?)"); return 1; }
     ApplyMenuStyle();
 
-    rbx::Frame frame;
-    rbx::Status status = rbx::Status::NoDataModel;
-    auto lastRead = std::chrono::steady_clock::time_point{};
-    auto lastClear = std::chrono::steady_clock::now();
-    bool lastCapsDown = false, lastInsertDown = false;
-    auto saveMsgUntil = std::chrono::steady_clock::time_point{};
+    std::thread consoleTh;
+    if (wantConsole) consoleTh = std::thread(ConsoleThread);
 
-    while (proc.Alive()) {
-        auto now = std::chrono::steady_clock::now();
-        if (now - lastClear > std::chrono::seconds(2)) { reader.ClearCaches(); lastClear = now; }
-        if (now - lastRead > std::chrono::milliseconds(16)) {  // ~60 Hz snapshot
-            rbx::Frame next;
-            status = reader.Snapshot(next);
-            if (status == rbx::Status::Ok) frame = std::move(next);
-            else frame.players.clear();  // never draw stale entities
-            lastRead = now;
+    auto lastToggleMenu = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    auto lastToggleTrig = lastToggleMenu;
+    auto saveMsgUntil = lastToggleMenu;
+    auto lastFpsSample = std::chrono::steady_clock::now();
+    int frames = 0;
+    float fps = 0.0f;
+    int listeningBind = 0;  // 0 none, 1 aim, 2 trigger, 3 menu, 4 quit
+
+    std::vector<AimCandidate> candidates;
+    candidates.reserve(64);
+
+    while (g_running && proc.Alive()) {
+        MenuState menu;
+        Binds binds;
+        {
+            std::lock_guard<std::mutex> lock(g_menuMu);
+            menu = g_menu;
+            binds = g_menu.binds;
         }
 
-        // Edge-detected toggles. CAPS LOCK/INSERT work regardless of overlay focus (raw key state),
-        // and are read even while the menu is closed.
-        bool capsDown = input::KeyDown(kTriggerToggleKey);
-        if (capsDown && !lastCapsDown) menu.triggerEnabled = !menu.triggerEnabled;
-        lastCapsDown = capsDown;
-        bool insertDown = input::KeyDown(kMenuToggleKey);
-        if (insertDown && !lastInsertDown) menu.open = !menu.open;
-        lastInsertDown = insertDown;
-        overlay.SetInteractive(menu.open);  // click-through except while the menu is open
+        if (input::KeyDown(binds.quit)) {
+            g_running = false;
+            break;
+        }
 
-        std::vector<AimCandidate> candidates;  // rebuilt each frame from the same snapshot the overlay draws
-        float screenW = 0, screenH = 0;
+        auto now = std::chrono::steady_clock::now();
+
+        // rebind capture: press any key while listening
+        if (listeningBind != 0) {
+            for (int vk = 1; vk < 256; ++vk) {
+                if (vk == binds.menu) continue;  // ignore menu key itself
+                if (input::KeyDown(vk)) {
+                    std::lock_guard<std::mutex> lock(g_menuMu);
+                    if (listeningBind == 1) g_menu.binds.aim = vk;
+                    else if (listeningBind == 2) g_menu.binds.trigger = vk;
+                    else if (listeningBind == 3) g_menu.binds.menu = vk;
+                    else if (listeningBind == 4) g_menu.binds.quit = vk;
+                    listeningBind = 0;
+                    break;
+                }
+            }
+        } else {
+            if (input::KeyDown(binds.menu) && now - lastToggleMenu > std::chrono::milliseconds(250)) {
+                std::lock_guard<std::mutex> lock(g_menuMu);
+                g_menu.open = !g_menu.open;
+                lastToggleMenu = now;
+            }
+            if (input::KeyDown(binds.trigger) && now - lastToggleTrig > std::chrono::milliseconds(250)) {
+                std::lock_guard<std::mutex> lock(g_menuMu);
+                g_menu.triggerEnabled = !g_menu.triggerEnabled;
+                lastToggleTrig = now;
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_menuMu);
+            menu = g_menu;
+            binds = g_menu.binds;
+        }
+        overlay.SetInteractive(menu.open);
+
+        rbx::Frame frame;
+        auto status = reader.ReadFrame(frame);
+
         bool haveBasis = false;
+        CameraBasis basis{};
+        float screenW = 0, screenH = 0;
+        candidates.clear();
 
-        bool ok = overlay.Frame([&](ImDrawList* dl, float w, float h) {
-            screenW = w;
-            screenH = h;
-            if (status != rbx::Status::Ok) dl->AddText({10, 10}, IM_COL32(255, 80, 80, 255), rbx::ToString(status));
-            CameraBasis basis{};
+        bool ok = overlay.Frame([&](ImDrawList* dl, float width, float height) {
+            screenW = width;
+            screenH = height;
+            float cx = width * 0.5f;
+            float cy = height * 0.5f;
+
+            ++frames;
+            if (now - lastFpsSample >= std::chrono::milliseconds(500)) {
+                float dt = std::chrono::duration<float>(now - lastFpsSample).count();
+                fps = frames / (dt > 0.001f ? dt : 0.001f);
+                frames = 0;
+                lastFpsSample = now;
+            }
+
+            if (menu.fovCircle && menu.aimEnabled)
+                dl->AddCircle({cx, cy}, menu.aimFovPx, IM_COL32(80, 140, 255, 90), 64, 1.2f);
+
             if (status == rbx::Status::Ok) {
                 basis = BasisFromRotation(frame.camRot, true);
                 if (!Orthonormal(basis)) basis = BasisFromRotation(frame.camRot, false);
-                haveBasis = true;
-                std::string filter = menu.nameFilter;
-                for (const auto& e : frame.players) {
-                    if (!filter.empty() && e.name.find(filter) == std::string::npos) continue;
-                    Vec3 top{e.pos.x, e.pos.y + kAboveRoot, e.pos.z}, bot{e.pos.x, e.pos.y - kBelowRoot, e.pos.z};
-                    auto st = WorldToScreen(frame.camPos, basis, menu.fov, w, h, top);
-                    auto sb = WorldToScreen(frame.camPos, basis, menu.fov, w, h, bot);
-                    if (!st || !sb) continue;
-                    float bh = sb->y - st->y, bw = bh * kWidthRatio, cx = (st->x + sb->x) * 0.5f;
-                    if (bh < 4 || bh > h * 2) continue;
-                    if (menu.espEnabled) {
-                        dl->AddRect({cx - bw / 2, st->y}, {cx + bw / 2, sb->y}, IM_COL32(255, 255, 255, 255));
-                        float frac = e.health / e.maxHealth;
-                        frac = frac < 0 ? 0 : (frac > 1 ? 1 : frac);
-                        dl->AddRectFilled(
-                            {cx - bw / 2 - 5, sb->y}, {cx - bw / 2 - 2, sb->y - bh * frac},
-                            IM_COL32(static_cast<int>(255 * (1 - frac)), static_cast<int>(255 * frac), 0, 255));
-                        char label[160];
-                        std::snprintf(label, sizeof(label), "%s [%.0fm]", e.name.c_str(),
-                                      Length(e.pos - frame.camPos) * 0.28f);
-                        dl->AddText({cx - bw / 2, st->y - 14}, IM_COL32(255, 255, 255, 255), label);
+                haveBasis = Orthonormal(basis);
+
+                if (haveBasis && menu.espEnabled) {
+                    for (const auto& p : frame.players) {
+                        if (menu.aliveOnly && p.health <= 0.0f) continue;
+                        if (!NameMatches(p.name, menu.nameFilter)) continue;
+
+                        Vec3 headPos{p.pos.x, p.pos.y + kAboveRoot, p.pos.z};
+                        Vec3 feetPos{p.pos.x, p.pos.y - kBelowRoot, p.pos.z};
+                        float aimFrac = AimFracForBone(menu.aimBone);
+                        float aimY = p.pos.y + kAboveRoot - (kAboveRoot + kBelowRoot) * aimFrac;
+                        Vec3 aimPos{p.pos.x, aimY, p.pos.z};
+
+                        auto sh = WorldToScreen(frame.camPos, basis, menu.fov, width, height, headPos);
+                        auto sf = WorldToScreen(frame.camPos, basis, menu.fov, width, height, feetPos);
+                        auto sa = WorldToScreen(frame.camPos, basis, menu.fov, width, height, aimPos);
+                        if (!sh || !sf || !sa) continue;
+
+                        float top = sh->y, bot = sf->y;
+                        if (bot < top) std::swap(top, bot);
+                        float h = bot - top;
+                        float w = h * kWidthRatio;
+                        float midX = (sh->x + sf->x) * 0.5f;
+                        float x0 = midX - w * 0.5f;
+                        float x1 = midX + w * 0.5f;
+
+                        ImU32 boxCol = p.health > 0.0f ? IM_COL32(90, 200, 255, 230) : IM_COL32(120, 120, 120, 180);
+                        if (menu.boxEnabled) DrawCornerBox(dl, x0, top, x1, bot, boxCol, 1.7f);
+                        if (menu.healthBarEnabled) DrawHealthBar(dl, x0, top, x1, bot, p.health, p.maxHealth);
+                        if (menu.snaplines) dl->AddLine({cx, height}, {midX, bot}, IM_COL32(90, 200, 255, 80), 1.0f);
+
+                        char label[128]{};
+                        if (menu.nameEnabled && menu.distEnabled)
+                            std::snprintf(label, sizeof(label), "%s  %.0fm", p.name.c_str(), sa->depth);
+                        else if (menu.nameEnabled)
+                            std::snprintf(label, sizeof(label), "%s", p.name.c_str());
+                        else if (menu.distEnabled)
+                            std::snprintf(label, sizeof(label), "%.0fm", sa->depth);
+                        if (label[0]) {
+                            ImVec2 ts = ImGui::CalcTextSize(label);
+                            float tx = midX - ts.x * 0.5f;
+                            float ty = top - ts.y - 2.0f;
+                            dl->AddRectFilled({tx - 2, ty - 1}, {tx + ts.x + 2, ty + ts.y + 1}, IM_COL32(0, 0, 0, 140));
+                            dl->AddText({tx, ty}, IM_COL32(240, 240, 240, 255), label);
+                        }
+                        candidates.push_back({p.name, sa->x, sa->y, sa->depth, p.health, p.maxHealth});
                     }
-                    candidates.push_back({e.name, cx, st->y + bh * kAimHeightFrac, st->depth});
                 }
             }
-            if (menu.triggerEnabled) dl->AddCircle({w / 2, h / 2}, menu.triggerTolPx, IM_COL32(255, 0, 0, 180));
 
-            if (!menu.open) return;
-            ImGui::SetNextWindowSize(ImVec2(300, 0), ImGuiCond_FirstUseEver);
-            ImGui::Begin("rbx-esp", &menu.open);
-            ImGui::TextColored(ImVec4(0.6f, 0.75f, 1.0f, 1.0f), "%s  |  %zu players", rbx::ToString(status),
-                                frame.players.size());
-            if (ImGui::Button("Save")) {
-                menu.lastSaveMsg = SaveMenu(menu) ? "saved" : "save FAILED (check file permissions)";
-                saveMsgUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            // MegaHack-style menu
+            if (menu.open) {
+                ImGui::SetNextWindowSize({360, 0}, ImGuiCond_FirstUseEver);
+                ImGui::Begin("rbx-esp", nullptr, ImGuiWindowFlags_NoCollapse);
+                ImGui::Text("%s  |  %zu ply  |  %.0f fps", rbx::ToString(status), frame.players.size(), fps);
+
+                if (ImGui::Button("Save")) {
+                    std::lock_guard<std::mutex> lock(g_menuMu);
+                    g_menu.lastSaveMsg = SaveMenu(g_menu) ? "saved" : "save FAILED";
+                    saveMsgUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                }
+                if (std::chrono::steady_clock::now() < saveMsgUntil) {
+                    ImGui::SameLine();
+                    std::lock_guard<std::mutex> lock(g_menuMu);
+                    ImGui::TextUnformatted(g_menu.lastSaveMsg.c_str());
+                }
+
+                ImGui::Separator();
+                if (ImGui::CollapsingHeader("ESP", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    if (ImGui::Checkbox("Enabled", &menu.espEnabled)) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.espEnabled = menu.espEnabled; }
+                    if (ImGui::Checkbox("Boxes", &menu.boxEnabled)) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.boxEnabled = menu.boxEnabled; }
+                    if (ImGui::Checkbox("Health bar", &menu.healthBarEnabled)) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.healthBarEnabled = menu.healthBarEnabled; }
+                    if (ImGui::Checkbox("Names", &menu.nameEnabled)) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.nameEnabled = menu.nameEnabled; }
+                    if (ImGui::Checkbox("Distance", &menu.distEnabled)) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.distEnabled = menu.distEnabled; }
+                    if (ImGui::Checkbox("Snaplines", &menu.snaplines)) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.snaplines = menu.snaplines; }
+                    if (ImGui::Checkbox("Alive only", &menu.aliveOnly)) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.aliveOnly = menu.aliveOnly; }
+                    if (ImGui::InputText("Name filter", menu.nameFilter, sizeof(menu.nameFilter))) {
+                        std::lock_guard<std::mutex> l(g_menuMu);
+                        std::memcpy(g_menu.nameFilter, menu.nameFilter, sizeof(menu.nameFilter));
+                    }
+                }
+                if (ImGui::CollapsingHeader("Aim", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    if (ImGui::Checkbox("Aim assist", &menu.aimEnabled)) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.aimEnabled = menu.aimEnabled; }
+                    if (ImGui::Checkbox("Triggerbot", &menu.triggerEnabled)) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.triggerEnabled = menu.triggerEnabled; }
+                    if (ImGui::Checkbox("Sticky target", &menu.stickyAim)) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.stickyAim = menu.stickyAim; }
+                    if (ImGui::Checkbox("FOV circle", &menu.fovCircle)) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.fovCircle = menu.fovCircle; }
+                    const char* bones[] = {"Head", "Chest", "Pelvis"};
+                    if (ImGui::Combo("Bone", &menu.aimBone, bones, 3)) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.aimBone = menu.aimBone; }
+                    if (ImGui::SliderFloat("Aim FOV", &menu.aimFovPx, 10.0f, 400.0f, "%.0f px")) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.aimFovPx = menu.aimFovPx; }
+                    if (ImGui::SliderFloat("Smoothing", &menu.smoothing, 0.01f, 1.0f, "%.2f")) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.smoothing = menu.smoothing; }
+                    if (ImGui::SliderFloat("Trigger tol", &menu.triggerTolPx, 1.0f, 40.0f, "%.0f px")) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.triggerTolPx = menu.triggerTolPx; }
+                    if (ImGui::SliderFloat("Max distance", &menu.maxAimDist, 50.0f, 1000.0f, "%.0f")) { std::lock_guard<std::mutex> l(g_menuMu); g_menu.maxAimDist = menu.maxAimDist; }
+                }
+                if (ImGui::CollapsingHeader("Keybinds (laptop-safe)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    auto bindBtn = [&](const char* label, int current, int which) {
+                        char buf[64];
+                        if (listeningBind == which)
+                            std::snprintf(buf, sizeof(buf), "%s: ... press key ...", label);
+                        else
+                            std::snprintf(buf, sizeof(buf), "%s: %s", label, input::VkName(current));
+                        if (ImGui::Button(buf)) listeningBind = which;
+                    };
+                    bindBtn("Aim (hold)", binds.aim, 1);
+                    bindBtn("Trigger toggle", binds.trigger, 2);
+                    bindBtn("Menu", binds.menu, 3);
+                    bindBtn("Quit", binds.quit, 4);
+                    ImGui::TextWrapped("Defaults: RALT aim, CAPS trigger, INSERT menu, END quit. "
+                                       "No side mouse buttons required.");
+                }
+                if (ImGui::CollapsingHeader("Camera")) {
+                    if (ImGui::SliderFloat("Vertical FOV", &menu.fov, 40.0f, 110.0f, "%.0f deg")) {
+                        std::lock_guard<std::mutex> l(g_menuMu);
+                        g_menu.fov = menu.fov;
+                    }
+                }
+                if (g_consoleMode && ImGui::CollapsingHeader("Console")) {
+                    ImGui::TextWrapped("Console is live in the terminal. Type help there.");
+                    std::lock_guard<std::mutex> l(g_menuMu);
+                    if (!g_menu.consoleLog.empty()) ImGui::TextWrapped("%s", g_menu.consoleLog.c_str());
+                }
+                ImGui::End();
             }
-            if (std::chrono::steady_clock::now() < saveMsgUntil) {
-                ImGui::SameLine();
-                ImGui::TextUnformatted(menu.lastSaveMsg.c_str());
-            }
-            ImGui::Separator();
-            ImGui::Checkbox("ESP", &menu.espEnabled);
-            ImGui::Checkbox("Aim assist (hold side mouse button)", &menu.aimEnabled);
-            ImGui::Checkbox("Triggerbot (or CAPS LOCK)", &menu.triggerEnabled);
-            ImGui::InputText("Name filter", menu.nameFilter, sizeof(menu.nameFilter));
-            ImGui::SliderFloat("Camera FOV", &menu.fov, 40.0f, 110.0f, "%.0f deg");
-            ImGui::SliderFloat("Aim FOV", &menu.aimFovPx, 10.0f, 400.0f, "%.0f px");
-            ImGui::SliderFloat("Smoothing", &menu.smoothing, 0.01f, 1.0f, "%.2f");
-            ImGui::SliderFloat("Trigger tolerance", &menu.triggerTolPx, 1.0f, 50.0f, "%.0f px");
-            ImGui::End();
         });
+
         if (!ok) break;
-        if (status != rbx::Status::Ok || !haveBasis || screenW < 1 || screenH < 1) continue;
+        if (status != rbx::Status::Ok || !haveBasis || screenW < 1.0f || screenH < 1.0f) continue;
 
-        // Everything past this point can move the mouse or click, so re-verify focus right here,
-        // the frame it's about to act, not once at loop start. While the menu is open the window
-        // isn't click-through, so skip acting on the game to avoid fighting the user's own clicks.
-        if (menu.open || !input::ForegroundIsPid(proc.pid())) continue;
-        float cx = screenW / 2.0f, cy = screenH / 2.0f;  // ASSUMPTION: default centered crosshair/FOV reticle
+        if (menu.open || !input::ForegroundIsPid(proc.pid())) {
+            if (!menu.stickyAim) {
+                std::lock_guard<std::mutex> l(g_menuMu);
+                g_menu.stickyName.clear();
+            }
+            continue;
+        }
 
-        if (menu.aimEnabled && input::KeyDown(kAimKey)) {
-            if (auto target = SelectTarget(candidates, cx, cy, menu.aimFovPx)) {
+        float cx = screenW * 0.5f, cy = screenH * 0.5f;
+
+        if (menu.aimEnabled && input::KeyDown(binds.aim)) {
+            auto target = SelectTarget(candidates, cx, cy, menu.aimFovPx,
+                                       menu.stickyAim ? menu.stickyName : std::string{}, menu.maxAimDist);
+            if (target) {
+                if (menu.stickyAim) {
+                    std::lock_guard<std::mutex> l(g_menuMu);
+                    g_menu.stickyName = target->name;
+                }
                 float dx, dy;
                 SmoothedDelta(cx, cy, target->screenX, target->screenY, menu.smoothing, dx, dy);
-                input::MoveMouseRelative(static_cast<int>(dx), static_cast<int>(dy));
+                if (std::fabs(dx) >= 0.5f || std::fabs(dy) >= 0.5f)
+                    input::MoveMouseRelative(static_cast<int>(dx), static_cast<int>(dy));
+            } else if (menu.stickyAim) {
+                std::lock_guard<std::mutex> l(g_menuMu);
+                g_menu.stickyName.clear();
             }
         }
+
         if (menu.triggerEnabled) {
-            if (auto target = SelectTarget(candidates, cx, cy, menu.triggerTolPx * 3))
-                if (OnTarget(cx, cy, target->screenX, target->screenY, menu.triggerTolPx)) input::ClickLeft();
+            auto target = SelectTarget(candidates, cx, cy, menu.triggerTolPx * 4.0f, {}, menu.maxAimDist);
+            if (target && OnTarget(cx, cy, target->screenX, target->screenY, menu.triggerTolPx))
+                input::ClickLeft();
         }
     }
+
+    g_running = false;
+    if (consoleTh.joinable()) {
+        // stdin may block; user can press enter after quit
+        consoleTh.detach();
+    }
+    if (!proc.Alive()) std::printf("process exited\n");
     return 0;
 }
