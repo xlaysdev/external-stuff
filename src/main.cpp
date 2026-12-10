@@ -354,6 +354,45 @@ void ConsoleThread() {
     }
 }
 
+void PrintHelp(const char* argv0) {
+    std::printf(
+        "rbx-esp - external Roblox ESP + aim assist + triggerbot (read-only process memory, no injection)\n"
+        "\n"
+        "Usage:\n"
+        "  %s [options]\n"
+        "\n"
+        "Options:\n"
+        "  --help, -h           show this message and exit\n"
+        "  --probe              attach, read one snapshot, print it, and exit (no overlay)\n"
+        "  --console            also open a command-line thread (MegaHack-style); type help there\n"
+        "  --fov DEG            vertical camera FOV in degrees, default 70 (Roblox's own default)\n"
+        "  --aim-fov PX         aim-assist selection radius in screen pixels, default 120\n"
+        "  --smoothing F        aim pull speed, 0..1, 1 = snap instantly, default 0.28\n"
+        "  --trigger-tol PX     triggerbot fire tolerance in pixels, default 6\n"
+        "\n"
+        "Default keybinds (laptop-safe: no Insert-row dependency, no mouse side button needed):\n"
+        "  RALT                 hold: aim assist\n"
+        "  CAPS LOCK             toggle: triggerbot\n"
+        "  INSERT                toggle: menu\n"
+        "  END                   quit\n"
+        "  All four are rebindable live from the menu's \"Keybinds\" section (click, then press a\n"
+        "  key) or, with --console, via `bind aim|trigger|menu|quit <key>`. Rebinds persist across\n"
+        "  restarts once saved (the menu's Save button, or the console's `save` command).\n"
+        "\n"
+        "Settings file: rbx-esp.cfg, written next to the exe by Save/save, loaded automatically at\n"
+        "startup. CLI flags above override whatever is in that file for the current run.\n"
+        "\n"
+        "Console commands (only with --console; type `help` once it's running for the full list):\n"
+        "  status, players, esp/aim/trigger [on|off], box/names/dist/snap/fovcircle/sticky/alive,\n"
+        "  set fov|aimfov|smooth|triggertol|maxdist <value>, bone head|chest|pelvis, filter <text>,\n"
+        "  bind aim|trigger|menu|quit <key>, binds, save, load, quit\n"
+        "\n"
+        "This build is pure external: it only calls ReadProcessMemory against RobloxPlayerBeta.exe.\n"
+        "It does not inject code and has no Luau execution (the console's `exec` command says so and\n"
+        "refuses, rather than attempting it).\n",
+        argv0);
+}
+
 int RunProbe(Process& proc, const ModuleRange& mod) {
     rbx::Reader reader(proc, mod.base, mod.size);
     rbx::Frame frame;
@@ -378,7 +417,10 @@ int main(int argc, char** argv) {
     LoadMenu(g_menu);
 
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--probe") == 0) probe = true;
+        if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            PrintHelp(argv[0]);
+            return 0;
+        } else if (std::strcmp(argv[i], "--probe") == 0) probe = true;
         else if (std::strcmp(argv[i], "--console") == 0) wantConsole = true;
         else if (std::strcmp(argv[i], "--fov") == 0 && i + 1 < argc)
             g_menu.fov = std::strtof(argv[++i], nullptr);
@@ -388,6 +430,10 @@ int main(int argc, char** argv) {
             g_menu.smoothing = std::strtof(argv[++i], nullptr);
         else if (std::strcmp(argv[i], "--trigger-tol") == 0 && i + 1 < argc)
             g_menu.triggerTolPx = std::strtof(argv[++i], nullptr);
+        else {
+            std::fprintf(stderr, "unrecognized option '%s' — run with --help for usage\n", argv[i]);
+            return 1;
+        }
     }
     g_consoleMode = wantConsole;
 
