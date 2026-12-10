@@ -1,6 +1,9 @@
 name: build
 on: [push, workflow_dispatch]
 
+permissions:
+  contents: write  # needed for the release step below
+
 jobs:
   core-test:
     runs-on: ubuntu-latest
@@ -25,8 +28,18 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --target rbx-esp
 
-      - name: Upload binary
+      - name: Upload binary (workflow artifact)
         uses: actions/upload-artifact@v4
         with:
           name: rbx-esp
           path: build/Release/rbx-esp.exe
+
+      - name: Publish GitHub release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: rbx-esp build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: build/Release/rbx-esp.exe
