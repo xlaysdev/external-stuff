@@ -8,10 +8,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Configure
         run: cmake -S . -B build
-      - name: Build core test
-        run: cmake --build build --target test_core
-      - name: Run core test
-        run: build/test_core
+      - name: Build core tests
+        run: cmake --build build --target test_core --target test_aim
+      - name: Run core tests
+        run: build/test_core && build/test_aim
 
   windows-build:
     needs: core-test

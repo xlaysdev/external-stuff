@@ -143,6 +143,10 @@ public:
         return p;
     }
 
+    // Alias: main.cpp calls this name. Same thing as Snapshot(), kept so the portable test
+    // (which calls Snapshot directly) and main.cpp's ReadFrame call both work off one implementation.
+    Status ReadFrame(Frame& out) const { return Snapshot(out); }
+
     Status Snapshot(Frame& out) const {
         out = Frame{};
         auto dm = DataModel();
