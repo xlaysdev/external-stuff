@@ -80,6 +80,16 @@ struct MenuState {
     float triggerTolPx = 6.0f;
     float maxAimDist = 400.0f;
     char nameFilter[64] = "";
+    // Movement: writes straight into the local Humanoid's own WalkSpeed/JumpHeight fields every
+    // tick while enabled — the same fields Roblox's own engine reads each frame, nothing
+    // simulated. Defaults are Roblox's own stock values (16 studs/s walk, 7.2 studs jump height),
+    // not invented. UNCALIBRATED/UNVERIFIED: whether a given experience accepts a client-set
+    // WalkSpeed without correcting or flagging it depends on that experience's own server-side
+    // movement validation, which this tool has no way to know in advance.
+    bool speedEnabled = false;
+    float walkSpeed = 16.0f;
+    bool jumpEnabled = false;
+    float jumpHeight = 7.2f;
     Binds binds;
     std::string lastSaveMsg;
     std::string stickyName;
@@ -110,6 +120,10 @@ void LoadMenu(MenuState& m) {
     m.smoothing = config::GetFloat(kv, "smoothing", m.smoothing);
     m.triggerTolPx = config::GetFloat(kv, "trigger_tol_px", m.triggerTolPx);
     m.maxAimDist = config::GetFloat(kv, "max_aim_dist", m.maxAimDist);
+    m.speedEnabled = config::GetBool(kv, "speed_enabled", m.speedEnabled);
+    m.walkSpeed = config::GetFloat(kv, "walk_speed", m.walkSpeed);
+    m.jumpEnabled = config::GetBool(kv, "jump_enabled", m.jumpEnabled);
+    m.jumpHeight = config::GetFloat(kv, "jump_height", m.jumpHeight);
     m.binds.aim = static_cast<int>(config::GetFloat(kv, "bind_aim", static_cast<float>(m.binds.aim)));
     m.binds.trigger = static_cast<int>(config::GetFloat(kv, "bind_trigger", static_cast<float>(m.binds.trigger)));
     m.binds.menu = static_cast<int>(config::GetFloat(kv, "bind_menu", static_cast<float>(m.binds.menu)));
@@ -137,6 +151,10 @@ bool SaveMenu(const MenuState& m) {
         {"smoothing", std::to_string(m.smoothing)},
         {"trigger_tol_px", std::to_string(m.triggerTolPx)},
         {"max_aim_dist", std::to_string(m.maxAimDist)},
+        {"speed_enabled", m.speedEnabled ? "1" : "0"},
+        {"walk_speed", std::to_string(m.walkSpeed)},
+        {"jump_enabled", m.jumpEnabled ? "1" : "0"},
+        {"jump_height", std::to_string(m.jumpHeight)},
         {"bind_aim", std::to_string(m.binds.aim)},
         {"bind_trigger", std::to_string(m.binds.trigger)},
         {"bind_menu", std::to_string(m.binds.menu)},
@@ -230,6 +248,8 @@ std::string HandleCommand(const std::string& line) {
             "  esp [on|off]   aim [on|off]   trigger [on|off]\n"
             "  box / names / dist / snap / fovcircle / sticky / alive [on|off]\n"
             "  set fov <deg> | aimfov <px> | smooth <0-1> | triggertol <px> | maxdist <studs>\n"
+            "      | walkspeed <studs/s> | jumpheight <studs>\n"
+            "  speed [on|off]   jump [on|off]\n"
             "  bone head|chest|pelvis\n"
             "  filter <text> | filter clear\n"
             "  bind aim|trigger|menu|quit <key>     (RALT, CAPS, F6, MOUSE5, A, ...)\n"
@@ -273,6 +293,8 @@ std::string HandleCommand(const std::string& line) {
     if (cmd == "fovcircle") { std::string a; iss >> a; return std::string("fovcircle ") + setBool(m.fovCircle, a); }
     if (cmd == "sticky") { std::string a; iss >> a; return std::string("sticky ") + setBool(m.stickyAim, a); }
     if (cmd == "alive") { std::string a; iss >> a; return std::string("alive ") + setBool(m.aliveOnly, a); }
+    if (cmd == "speed") { std::string a; iss >> a; return std::string("speed ") + setBool(m.speedEnabled, a); }
+    if (cmd == "jump") { std::string a; iss >> a; return std::string("jump ") + setBool(m.jumpEnabled, a); }
     if (cmd == "set") {
         std::string key; float v;
         iss >> key >> v;
@@ -282,6 +304,8 @@ std::string HandleCommand(const std::string& line) {
         if (key == "smooth" || key == "smoothing") { m.smoothing = v; return "smoothing set"; }
         if (key == "triggertol") { m.triggerTolPx = v; return "triggertol set"; }
         if (key == "maxdist") { m.maxAimDist = v; return "maxdist set"; }
+        if (key == "walkspeed") { m.walkSpeed = v; return "walkspeed set (enable with 'speed on')"; }
+        if (key == "jumpheight") { m.jumpHeight = v; return "jumpheight set (enable with 'jump on')"; }
         return "unknown set key";
     }
     if (cmd == "bone") {
@@ -383,8 +407,9 @@ void PrintHelp(const char* argv0) {
         "startup. CLI flags above override whatever is in that file for the current run.\n"
         "\n"
         "Console commands (only with --console; type `help` once it's running for the full list):\n"
-        "  status, players, esp/aim/trigger [on|off], box/names/dist/snap/fovcircle/sticky/alive,\n"
-        "  set fov|aimfov|smooth|triggertol|maxdist <value>, bone head|chest|pelvis, filter <text>,\n"
+        "  status, players, esp/aim/trigger/speed/jump [on|off], box/names/dist/snap/fovcircle/\n"
+        "  sticky/alive, set fov|aimfov|smooth|triggertol|maxdist|walkspeed|jumpheight <value>,\n"
+        "  bone head|chest|pelvis, filter <text>,\n"
         "  bind aim|trigger|menu|quit <key>, binds, save, load, quit\n"
         "\n"
         "This build is pure external: it only calls ReadProcessMemory against RobloxPlayerBeta.exe.\n"
@@ -674,10 +699,55 @@ int main(int argc, char** argv) {
                     if (!g_menu.consoleLog.empty()) ImGui::TextWrapped("%s", g_menu.consoleLog.c_str());
                 }
                 ImGui::End();
+
+                // A second, separate window — Movement. Writes WalkSpeed/JumpHeight straight into
+                // the local Humanoid every tick while enabled (see the main loop below); nothing
+                // here simulates input or touches any other process's code.
+                ImGui::SetNextWindowPos({380, 10}, ImGuiCond_FirstUseEver);
+                ImGui::SetNextWindowSize({260, 0}, ImGuiCond_FirstUseEver);
+                ImGui::Begin("rbx-esp - Movement", nullptr, ImGuiWindowFlags_NoCollapse);
+                if (frame.localHumanoid == 0)
+                    ImGui::TextColored({1.0f, 0.5f, 0.5f, 1.0f}, "local Humanoid not found\n(no character this frame?)");
+                if (ImGui::Checkbox("Speed hack", &menu.speedEnabled)) {
+                    std::lock_guard<std::mutex> l(g_menuMu);
+                    g_menu.speedEnabled = menu.speedEnabled;
+                }
+                if (ImGui::SliderFloat("Walk speed", &menu.walkSpeed, 1.0f, 300.0f, "%.0f studs/s")) {
+                    std::lock_guard<std::mutex> l(g_menuMu);
+                    g_menu.walkSpeed = menu.walkSpeed;
+                }
+                ImGui::TextDisabled("Roblox default: 16");
+                ImGui::Separator();
+                if (ImGui::Checkbox("Jump height", &menu.jumpEnabled)) {
+                    std::lock_guard<std::mutex> l(g_menuMu);
+                    g_menu.jumpEnabled = menu.jumpEnabled;
+                }
+                if (ImGui::SliderFloat("Jump height##slider", &menu.jumpHeight, 1.0f, 100.0f, "%.1f studs")) {
+                    std::lock_guard<std::mutex> l(g_menuMu);
+                    g_menu.jumpHeight = menu.jumpHeight;
+                }
+                ImGui::TextDisabled("Roblox default: 7.2");
+                ImGui::Separator();
+                ImGui::TextWrapped(
+                    "Writes directly to your own character's WalkSpeed/JumpHeight every frame. "
+                    "Whether an experience's own server corrects or flags this is up to that "
+                    "experience, not this tool.");
+                ImGui::End();
             }
         });
 
         if (!ok) break;
+
+        // Movement writes: independent of focus/menu-open, since they're not fighting the user's
+        // mouse the way aim/trigger would be — just keeping our own character's fields set each
+        // tick, the same way the game itself would if the player dragged the WalkSpeed slider in
+        // a dev console. Requires a resolved local Humanoid this frame; silently skipped otherwise
+        // rather than writing to address 0.
+        if (status == rbx::Status::Ok && frame.localHumanoid != 0) {
+            if (menu.speedEnabled) proc.Write<float>(frame.localHumanoid + Offsets::Humanoid::WalkSpeed, menu.walkSpeed);
+            if (menu.jumpEnabled) proc.Write<float>(frame.localHumanoid + Offsets::Humanoid::JumpHeight, menu.jumpHeight);
+        }
+
         if (status != rbx::Status::Ok || !haveBasis || screenW < 1.0f || screenH < 1.0f) continue;
 
         if (menu.open || !input::ForegroundIsPid(proc.pid())) {

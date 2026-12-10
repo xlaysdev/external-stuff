@@ -6,6 +6,7 @@
 #include <optional>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 
 #include "memory.hpp"
 
@@ -44,7 +45,12 @@ public:
             err_ = ERROR_NOT_FOUND;
             return false;
         }
-        h_ = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, found);
+        // VM_WRITE/VM_OPERATION are needed for the movement writes (WalkSpeed/JumpHeight) in
+        // main.cpp; everything else in this project only ever reads. If this fails where the
+        // read-only rights used to succeed, that specifically means read access is still fine but
+        // write access was refused — a different, narrower failure than Attach() failing outright.
+        h_ = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                         FALSE, found);
         if (!h_) {
             err_ = GetLastError();
             return false;
@@ -101,6 +107,21 @@ public:
     bool ReadRaw(uintptr_t addr, void* out, size_t n) const override {
         SIZE_T got = 0;
         return h_ && ReadProcessMemory(h_, reinterpret_cast<LPCVOID>(addr), out, n, &got) && got == n;
+    }
+
+    // Writes into the game's own process — used only for values the game already reads every
+    // frame from its own memory (WalkSpeed, JumpHeight), never for code or injected logic.
+    // Partial writes count as failures, same as partial reads.
+    bool WriteRaw(uintptr_t addr, const void* data, size_t n) const {
+        SIZE_T wrote = 0;
+        return h_ && PlausibleAddress(addr) &&
+               WriteProcessMemory(h_, reinterpret_cast<LPVOID>(addr), data, n, &wrote) && wrote == n;
+    }
+
+    template <class T>
+    bool Write(uintptr_t addr, const T& value) const {
+        static_assert(std::is_trivially_copyable_v<T>);
+        return WriteRaw(addr, &value, sizeof(T));
     }
 
     DWORD pid() const { return pid_; }

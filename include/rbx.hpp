@@ -44,6 +44,7 @@ struct Frame {
     float camRot[9]{};
     std::string localName;
     std::vector<PlayerEntry> players;  // local player excluded
+    uintptr_t localHumanoid = 0;  // 0 if the local character/Humanoid wasn't found this frame
 };
 
 enum class Status {
@@ -177,6 +178,12 @@ public:
         std::unordered_map<std::string, uintptr_t> byName;
         for (uintptr_t c : Children(*workspace))
             if (auto n = Name(c)) byName.emplace(*n, c);
+
+        // Local character/Humanoid, if present this frame (not present before spawn/during respawn).
+        // Exposed as a raw address, not a value, since the only reason to resolve it is to let the
+        // caller WRITE to it (WalkSpeed/JumpHeight) — Reader itself never writes.
+        if (auto it = byName.find(out.localName); it != byName.end())
+            if (auto hum = FindChildByClass(it->second, "Humanoid")) out.localHumanoid = *hum;
 
         for (uintptr_t pl : Children(*players)) {
             if (pl == *local) continue;
